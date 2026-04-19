@@ -1,0 +1,117 @@
+# =============================================================================
+# PIPELINE — .NET Framework 4.8 (Legacy)
+# Agente: Windows | Build: MSBuild | Deploy: Azure Web App (Windows)
+# Escenario: Aplicaciones empresariales legacy que no pueden migrar a .NET moderno
+# =============================================================================
+
+name: LegacyAPI-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - apps/legacy-net48/**
+      - pipelines/azure-pipelines-net48.yml
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - apps/legacy-net48/**
+
+pool:
+  vmImage: 'windows-latest'   # .NET 4.8 requiere agente Windows
+
+variables:
+  solution: 'apps/legacy-net48/src/LegacyApi/LegacyApi.csproj'
+  buildPlatform: 'AnyCPU'
+  buildConfiguration: 'Release'
+  artifactName: 'legacy-api-drop'
+
+stages:
+
+# =============================================================================
+# STAGE 1 — BUILD & PACKAGE
+# =============================================================================
+- stage: Build
+  displayName: 'Build .NET 4.8'
+  jobs:
+  - job: BuildJob
+    displayName: 'MSBuild + NuGet Restore'
+    steps:
+
+    - task: NuGetToolInstaller@1
+      displayName: 'Install NuGet'
+
+    - task: NuGetCommand@2
+      displayName: 'NuGet Restore'
+      inputs:
+        restoreSolution: '$(solution)'
+
+    - task: VSBuild@1
+      displayName: 'MSBuild — Release'
+      inputs:
+        solution: '$(solution)'
+        msbuildArgs: '/p:DeployOnBuild=true /p:WebPublishMethod=Package /p:PackageAsSingleFile=true /p:SkipInvalidConfigurations=true /p:PackageLocation="$(Build.ArtifactStagingDirectory)"'
+        platform: '$(buildPlatform)'
+        configuration: '$(buildConfiguration)'
+
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Artifact'
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+        ArtifactName: '$(artifactName)'
+
+# =============================================================================
+# STAGE 2 — DEPLOY TO STAGING (solo en develop/main)
+# =============================================================================
+- stage: DeployStaging
+  displayName: 'Deploy to Staging'
+  dependsOn: Build
+  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+  - deployment: DeployToStaging
+    displayName: 'Azure Web App — Staging'
+    environment: staging
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            displayName: 'Deploy to Azure Web App'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              appType: 'webApp'           # Windows Web App
+              appName: '$(WEBAPP_NAME_STAGING)'
+              package: '$(Pipeline.Workspace)/$(artifactName)/**/*.zip'
+              deploymentMethod: 'auto'
+
+# =============================================================================
+# STAGE 3 — DEPLOY TO PROD (solo en main con approval gate)
+# =============================================================================
+- stage: DeployProd
+  displayName: 'Deploy to Production'
+  dependsOn: DeployStaging
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployToProd
+    displayName: 'Azure Web App — Production'
+    environment: production    # Configura approval gate en Azure DevOps Environments
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            displayName: 'Deploy to Production'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              appType: 'webApp'
+              appName: '$(WEBAPP_NAME_PROD)'
+              package: '$(Pipeline.Workspace)/$(artifactName)/**/*.zip'
+              deploymentMethod: 'auto'

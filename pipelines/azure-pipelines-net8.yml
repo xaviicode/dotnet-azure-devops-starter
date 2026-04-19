@@ -1,0 +1,170 @@
+# =============================================================================
+# PIPELINE — .NET 8 Minimal API (Modern)
+# Agente: Linux | Build: dotnet CLI | Container: Docker → ACR → Azure Web App
+# Escenario: Proyectos nuevos o migrados a .NET moderno con contenedores
+# =============================================================================
+
+name: ModernAPI-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - apps/modern-net8/**
+      - pipelines/azure-pipelines-net8.yml
+      - docker/**
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - apps/modern-net8/**
+      - docker/**
+
+pool:
+  vmImage: 'ubuntu-latest'   # .NET 8 corre en Linux — más rápido y barato
+
+variables:
+  projectPath: 'apps/modern-net8/src/ModernApi/ModernApi.csproj'
+  testPath: 'apps/modern-net8/tests/ModernApi.Tests/ModernApi.Tests.csproj'
+  dockerfilePath: 'docker/Dockerfile'
+  imageRepository: 'modern-api'
+  containerRegistry: '$(ACR_NAME).azurecr.io'
+  imageTag: '$(Build.BuildId)'
+
+stages:
+
+# =============================================================================
+# STAGE 1 — BUILD & TEST
+# =============================================================================
+- stage: BuildAndTest
+  displayName: 'Build & Test .NET 8'
+  jobs:
+  - job: BuildTestJob
+    displayName: 'dotnet build + test + coverage'
+    steps:
+
+    - task: UseDotNet@2
+      displayName: 'Use .NET 8 SDK'
+      inputs:
+        packageType: 'sdk'
+        version: '8.x'
+
+    - script: dotnet restore $(projectPath)
+      displayName: 'dotnet restore'
+
+    - script: dotnet build $(projectPath) --configuration Release --no-restore
+      displayName: 'dotnet build'
+
+    - script: |
+        dotnet test $(testPath) \
+          --configuration Release \
+          --no-build \
+          --logger "trx;LogFileName=test-results.trx" \
+          --collect:"XPlat Code Coverage" \
+          --results-directory $(Build.ArtifactStagingDirectory)/TestResults
+      displayName: 'dotnet test + coverage'
+
+    - task: PublishTestResults@2
+      displayName: 'Publish Test Results'
+      inputs:
+        testResultsFormat: 'VSTest'
+        testResultsFiles: '$(Build.ArtifactStagingDirectory)/TestResults/*.trx'
+
+    - task: PublishCodeCoverageResults@1
+      displayName: 'Publish Code Coverage'
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: '$(Build.ArtifactStagingDirectory)/TestResults/**/coverage.cobertura.xml'
+
+# =============================================================================
+# STAGE 2 — DOCKER BUILD & PUSH
+# =============================================================================
+- stage: DockerBuild
+  displayName: 'Docker Build & Push to ACR'
+  dependsOn: BuildAndTest
+  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+  - job: DockerJob
+    displayName: 'Build image and push to Azure Container Registry'
+    steps:
+
+    - task: AzureCLI@2
+      displayName: 'Login to ACR'
+      inputs:
+        azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          az acr login --name $(ACR_NAME)
+
+    - task: Docker@2
+      displayName: 'Build Docker image'
+      inputs:
+        containerRegistry: '$(ACR_SERVICE_CONNECTION)'
+        repository: '$(imageRepository)'
+        command: 'build'
+        Dockerfile: '$(dockerfilePath)'
+        buildContext: '.'
+        tags: |
+          $(imageTag)
+          latest
+
+    - task: Docker@2
+      displayName: 'Push to ACR'
+      inputs:
+        containerRegistry: '$(ACR_SERVICE_CONNECTION)'
+        repository: '$(imageRepository)'
+        command: 'push'
+        tags: |
+          $(imageTag)
+          latest
+
+# =============================================================================
+# STAGE 3 — DEPLOY TO STAGING (container)
+# =============================================================================
+- stage: DeployStaging
+  displayName: 'Deploy Container — Staging'
+  dependsOn: DockerBuild
+  jobs:
+  - deployment: DeployContainerStaging
+    displayName: 'Azure Web App for Containers — Staging'
+    environment: staging
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebAppContainer@1
+            displayName: 'Deploy container to staging'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              appName: '$(WEBAPP_NAME_STAGING)'
+              imageName: '$(containerRegistry)/$(imageRepository):$(imageTag)'
+
+# =============================================================================
+# STAGE 4 — DEPLOY TO PROD (approval gate)
+# =============================================================================
+- stage: DeployProd
+  displayName: 'Deploy Container — Production'
+  dependsOn: DeployStaging
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployContainerProd
+    displayName: 'Azure Web App for Containers — Production'
+    environment: production
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebAppContainer@1
+            displayName: 'Deploy container to production'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              appName: '$(WEBAPP_NAME_PROD)'
+              imageName: '$(containerRegistry)/$(imageRepository):$(imageTag)'

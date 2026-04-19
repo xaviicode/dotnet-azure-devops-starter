@@ -1,0 +1,25 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+packages/
+*.nupkg
+TestResults/
+coverage/
+*.trx
+
+# Docker
+.dockerignore
+
+# Azure
+.azure/
+
+# Env
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db
